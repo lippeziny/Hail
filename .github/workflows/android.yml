@@ -1,39 +1,102 @@
-name: Android CI
+name: Build Hail APK
 
 on:
+  workflow_dispatch:
   push:
-    branches:
-      - master
+    branches: [master]
     paths-ignore:
       - '**.md'
       - 'fastlane/**'
-      - '.github/**'
-      - '!.github/workflows/android.yml'
+  pull_request:
+    branches: [master]
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk-hail-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
-    if: ${{ !startsWith(github.event.head_commit.message, '[skip ci]') && github.repository_owner == 'aistra0528' }}
+    timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Setup Java JDK
-        uses: actions/setup-java@v4
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
-      - name: Build with Gradle
-        run: |
-          echo "commit=$(echo ${{ github.sha }} | cut -c-7)" >> $GITHUB_ENV
-          touch signing.properties
-          echo storeFile=../keystore.jks >> signing.properties
-          echo storePassword=${{ secrets.KEYSTORE_PASSWORD }} >> signing.properties
-          echo keyAlias=${{ secrets.KEYSTORE_ALIAS }} >> signing.properties
-          echo keyPassword=${{ secrets.KEYSTORE_ALIAS_PASSWORD }} >> signing.properties
-          echo ${{ secrets.KEYSTORE }} | base64 --decode > keystore.jks
-          ./gradlew assembleRelease
-      - name: Upload a Build Artifact
-        uses: actions/upload-artifact@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
         with:
-          name: Hail@${{ env.commit }}
-          path: app/build/outputs/apk/release/*.apk
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - name: Configure signing
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > keystore.jks
+            cat > signing.properties <<EOF
+          storeFile=../keystore.jks
+          storePassword=$STORE_PASS
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASS
+          EOF
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "Keystore secrets not set: Hail release build will fall back to debug signing."
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleRelease
+
+      - name: Stage APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          src=$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -1)
+          test -n "$src"
+          version=$(grep -hoE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts | head -1 | sed -E 's/.*"([^"]+)"/\1/') || true
+          version="${version:-1.10.0}"
+          cp "$src" "dist/hail-v${version}.apk"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "dist/hail-v${version}.apk"
+          ls -lh dist/
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hail-apk
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish APK to Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || 'apk-latest' }}
+          prerelease: ${{ github.event_name != 'release' }}
+          make_latest: false
+          files: dist/*.apk
+          fail_on_unmatched_files: true
+          body: |
+            APK Android do Hail gerado automaticamente.
+            Commit: `${{ github.sha }}` · Build: `#${{ github.run_number }}`
